@@ -40,8 +40,12 @@
  * TIMEOUT_MS (5 minutes) bounds the wait for the first results of a search
  * and, separately, the wait for each following results page.
  *
- * The script does not enforce Excel's sheet limits (1,048,576 rows, 16,384
- * columns): reduce larger result sets in SPL before exporting.
+ * Excel's limit of 1,048,576 rows per sheet (header included) is enforced: a
+ * larger result set is not exported and the button shows
+ * "Too many rows for one Excel sheet (N, max 1048576)". The page fetching
+ * stops as soon as the limit is known to be exceeded. Reduce such result sets
+ * in SPL (or split them over several searches/sheets) before exporting.
+ * The 16,384-column limit is not checked.
  *
  * The script works from any app: reference it as
  * script="splunk_excel_extract:export_excel.js" and it loads xlsx.full.min.js
@@ -93,6 +97,7 @@
     var DEFAULT_SHEET = 'Results';
     var TIMEOUT_MS = 5 * 60 * 1000;        // max wait for a search's first results, then for each next page
     var MAX_CELL_CHARS = 32767;            // Excel hard limit per cell
+    var MAX_SHEET_ROWS = 1048576;          // Excel hard limit per sheet, header row included
     var MAX_COL_WIDTH = 60;
     var DATE_FORMAT = 'yyyy-mm-dd hh:mm:ss';
 
@@ -136,6 +141,14 @@
         names.push(name);
       }
       return names;
+    }
+
+    // Error shown when the rows of one search do not fit in one sheet. N counts
+    // the header row, like Excel's limit; "+" means "at least" (the fetching
+    // stopped as soon as the limit was exceeded, before the exact total was known).
+    function tooManyRows(dataRows, atLeast) {
+      return 'Too many rows for one Excel sheet (' + (dataRows + 1) + (atLeast ? '+' : '') +
+        ', max ' + MAX_SHEET_ROWS + ')';
     }
 
     function fieldName(field) {
@@ -291,7 +304,8 @@
     //     to know maxresultrows: offset simply advances by the number of rows
     //     actually received.
     // The loop stops at the job's resultCount (when the job is done and is not a
-    // post-process, whose row count is unknown) or at the first empty page.
+    // post-process, whose row count is unknown) or at the first empty page, or
+    // with an error as soon as the rows cannot fit in one Excel sheet.
     // (search/jobs/export was not used: it starts a new search, does not support
     // post-process and would not reuse the job the dashboard has already run.)
     // -------------------------------------------------------------------------
@@ -351,6 +365,15 @@
       appendPage(acc, firstPage);
 
       var total = knownResultCount(manager);
+      // Excel sheet limit: fail before fetching rows that could not be written.
+      if (total >= 0 && total + 1 > MAX_SHEET_ROWS) {
+        onError(tooManyRows(total, false));
+        return;
+      }
+      if (acc.rows.length + 1 > MAX_SHEET_ROWS) {
+        onError(tooManyRows(acc.rows.length, true));
+        return;
+      }
       if (!acc.rows.length || (total >= 0 && acc.rows.length >= total)) {
         onDone(acc);
         return;
@@ -390,6 +413,12 @@
         var page = pager.data() || {};
         var received = appendPage(acc, page);
         onProgress(acc.rows.length, total);
+        if (acc.rows.length + 1 > MAX_SHEET_ROWS) {
+          // Row count unknown in advance (post-process): stop at the limit.
+          finish();
+          onError(tooManyRows(acc.rows.length, true));
+          return;
+        }
         if (received === 0 || (total >= 0 && acc.rows.length >= total)) {
           finish();
           onDone(acc);
@@ -482,6 +511,13 @@
       var failed = false;
 
       function finishExport() {
+        for (var c = 0; c < collected.length; c++) {      // safety net, see fetchAllRows
+          var count = (collected[c].rows || []).length;
+          if (count + 1 > MAX_SHEET_ROWS) {
+            onError(tooManyRows(count, false));
+            return;
+          }
+        }
         try {
           var total = 0;
           var wb = XLSX.utils.book_new();

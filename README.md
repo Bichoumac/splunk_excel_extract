@@ -213,6 +213,7 @@ Constants that are not exposed as attributes can be changed at the top of `expor
 |----------|-------|---------|
 | `TIMEOUT_MS` | 5 minutes | Maximum wait for the first results of a search, then for each following results page, before giving up |
 | `MAX_CELL_CHARS` | 32,767 | Longer text values are truncated (Excel's limit per cell) |
+| `MAX_SHEET_ROWS` | 1,048,576 | Rows per sheet, header included (Excel's limit). A larger search is refused with `Too many rows for one Excel sheet` |
 | `MAX_COL_WIDTH` | 60 | Maximum column width (characters) |
 | `DATE_FORMAT` | `yyyy-mm-dd hh:mm:ss` | Excel format applied to `_time` |
 
@@ -265,7 +266,7 @@ Values are always written as typed cells, never as formulas: a value such as `=S
 - **Classic Simple XML only.** Dashboard Studio cannot load custom JavaScript.
 - **Client-side generation.** Memory and CPU of the user's machine are the limit: every row is held in the browser before the file is written. Very large exports (several hundred thousand cells) can make the browser slow or freeze; aggregate with SPL first.
 - **Splunk result cap.** The REST API returns at most `maxresultrows` rows per request (`limits.conf`, `[restapi]`, default 50,000). The script pages through the job with `offset` until every row is fetched, so no `limits.conf` change is needed; very large jobs simply take several requests. Results the search itself did not keep cannot be exported (for example events beyond a search-side limit, or the events a non-transforming base search drops before a post-process search runs).
-- **Excel limits.** 1,048,576 rows (header included) and 16,384 columns per sheet, 32,767 characters per cell, 31 characters per sheet name. Cell length and sheet names are handled by the script, but the row and column counts are **not checked**: a search with more than 1,048,575 result rows produces a sheet that Excel cannot open correctly. Reduce such result sets in SPL (`stats`, filters, `| head 1048575`) or split them over several searches/sheets.
+- **Excel limits.** 1,048,576 rows (header included) and 16,384 columns per sheet, 32,767 characters per cell, 31 characters per sheet name. Cell length and sheet names are handled by the script. The row count is **checked**: a search with more than 1,048,575 result rows is not exported and the button shows `Too many rows for one Excel sheet (N, max 1048576)` (N counts the header row); the page fetching stops as soon as the limit is exceeded. Reduce such result sets in SPL (`stats`, filters, `| head 1048575`) or split them over several searches/sheets. The column count is not checked.
 - **Basic formatting only.** Header row, auto-sized columns, filter and date format. SheetJS Community Edition does not write cell styles (colours, bold) or frozen panes.
 - **Only searches with an `id`** can be exported. Searches without an id are invisible to the script.
 - **Current state of the dashboard.** The export contains the results as currently run, with the current tokens and time range. A search that has not run yet (for example one depending on an unset token) makes the button wait until the 5-minute timeout (`TIMEOUT_MS`).
@@ -289,8 +290,9 @@ Values are always written as typed cells, never as formulas: a value such as `=S
 | Button shows `Export failed (see console)` | SheetJS could not build or write the file. The console shows the error (`[export_excel] Export failed`). |
 | Button stays on `Preparing... <n> rows` for a long time | A very large job is being fetched page by page. Wait, or reduce the result set in SPL. |
 | Changes to the JS have no effect | Static files are cached. Use `/_bump` and a hard refresh. |
-| Fewer rows than expected | Check the job's result count in the Job Inspector: the export contains every row of the job. Exactly 50,000 rows means an old cached `export_excel.js` without pagination: bump the static cache. |
-| Excel reports a problem with the file content | The sheet has more than 1,048,576 rows (see [Limitations](#limitations)). Reduce the result set in SPL. |
+| Fewer rows than expected | Check the job's result count in the Job Inspector: the export contains every row of the job. Exactly 50,000 rows has two usual causes: an old cached `export_excel.js` without pagination (bump the static cache), or a search that itself produced only 50,000 rows: for example `\| makeresults count=120000` is capped by `makeresults` at `maxresultrows` (warning in the job), and a post-process search only sees the rows of its base job. Event searches (`index=... \| fields ...`) and `stats` are not capped this way. |
+| Post-process export has the right row count but empty columns | The base search is a non-transforming event search without `\| fields`: Splunk only keeps the default fields (`_time`, `host`, `source`, ...) in its results, so the post-process cannot see the other fields. List them in the base search, e.g. `index=web \| fields _time status bytes`. |
+| Button shows `Too many rows for one Excel sheet (N, max 1048576)` | One search returns more rows than an Excel sheet can hold (1,048,576 rows, header included; `N+` means "at least N", the fetching stopped at the limit). Reduce the result set in SPL (`stats`, filters, `\| head 1048575`) or split it over several searches/sheets. |
 
 ## Splunk Cloud
 
