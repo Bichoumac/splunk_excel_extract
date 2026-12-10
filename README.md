@@ -33,7 +33,7 @@ Splunk cannot produce `.xlsx` files on its own (its export formats are CSV, JSON
 
 - One click downloads a real `.xlsx` file. It opens in Excel without a format warning, and accents and Unicode are preserved.
 - Exports any search or post-process search of the dashboard, referenced by its `id`.
-- **Full result set**: the export contains every row of the search, not only the page displayed in the table.
+- **Full result set**: the export contains every row of the search, not only the page displayed in the table. Results larger than the REST API page size (`maxresultrows`, 50,000 by default) are fetched page by page, with no `limits.conf` change.
 - **Multi-sheet workbooks**: export several searches into one file, one sheet per search.
 - **Typed cells**: numbers are written as numbers, `_time` as an Excel date, multivalue fields as multi-line cells.
 - Auto-sized columns and a filter on the header row of every sheet.
@@ -111,20 +111,24 @@ Splunk and browsers cache the files in `appserver/static` aggressively. After in
 
 Both dashboards are in the app navigation menu.
 
-### Excel Export Demo (`splunk_excel_extract`, default view)
+### Excel Export Demo (`excel_export_demo`, default view)
 
-Uses 250 generated rows (`makeresults`).
+Loads the script with `script="export_excel.js"` (same app). Uses 250 generated rows (`makeresults`), so it works on any instance without an index.
 
-- **Download Excel (.xlsx)** exports `search_export` to `events_<timestamp>.xlsx`.
-- **Download Excel (2 sheets)** exports `search_export` and `search_summary` into one workbook with the sheets `Events` and `Summary by host`.
+- **Download Excel (.xlsx)** exports the base search `search_export` (250 rows, columns `_time host status bytes response_ms user_id`) to `events_<timestamp>.xlsx`, sheet `Events`.
+- **Download Excel (2 sheets)** exports `search_export` and the post-process search `search_summary` (one row per host) into `events_and_summary_<timestamp>.xlsx`, with the sheets `Events` and `Summary by host`.
+
+The `user_id` column (`000001`, `000002`, ...) shows that values with leading zeros stay text, and `_time` is written as an Excel date.
 
 ### KPI Drilldown Export Demo (`kpi_drilldown_export_demo`)
 
-Uses `index=_internal`, with a time range picker.
+Loads the script with `script="splunk_excel_extract:export_excel.js"`, the form to use from another app. Uses `index=_internal`, with a time range picker. Its labels are in French.
 
-1. A Single Value shows the number of `ERROR` events.
+1. A Single Value shows the number of `ERROR` events (`index=_internal log_level=ERROR`).
 2. Clicking it sets the token `show_detail` and reveals a table of errors by `component` and `sourcetype`.
-3. Above the table, **Télécharger Excel (.xlsx)** exports the table's search (`search_detail`) to `detail_erreurs_<timestamp>.xlsx`, and **Masquer le tableau** hides the table again.
+3. Above the table, **Télécharger Excel (.xlsx)** exports the table's search (`search_detail`) to `detail_erreurs_<timestamp>.xlsx`, sheet `Erreurs`, and **Masquer le tableau** hides the table again (a standard Simple XML `data-unset-token` link, not part of this app's script).
+
+Users need access to `index=_internal` (admins by default) to see data in this demo.
 
 ## Adding an export button to a dashboard
 
@@ -153,7 +157,7 @@ The `app:file` form tells Splunk to load the file from that app's `appserver/sta
 </search>
 ```
 
-This works for global searches, searches inside a panel (`<table><search id="...">`) and post-process searches (`<search id="..." base="...">`). Exporting a post-process search exports exactly what the table shows, without pagination.
+This works for global searches, searches inside a panel (`<table><search id="...">`) and post-process searches (`<search id="..." base="...">`). Exporting a post-process search exports every row of the post-processed result, not only the rows displayed on the current page of the table.
 
 ### 3. Add a button
 
@@ -191,7 +195,7 @@ Sheet names are matched to the searches in order. Missing names default to `Resu
 
 ## Button attributes reference
 
-All attributes are optional, but `data-search` should always be set.
+All attributes are optional, but `data-search` should always be set. Boolean attributes accept `true` or `false` (case-insensitive); any other value means the default.
 
 | Attribute | Default | Description |
 |-----------|---------|-------------|
@@ -207,9 +211,13 @@ Constants that are not exposed as attributes can be changed at the top of `expor
 
 | Constant | Value | Meaning |
 |----------|-------|---------|
-| `TIMEOUT_MS` | 5 minutes | Maximum wait for a running search before giving up |
+| `TIMEOUT_MS` | 5 minutes | Maximum wait for the first results of a search, then for each following results page, before giving up |
+| `MAX_CELL_CHARS` | 32,767 | Longer text values are truncated (Excel's limit per cell) |
+| `MAX_SHEET_ROWS` | 1,048,576 | Rows per sheet, header included (Excel's limit). A larger search is refused with `Too many rows for one Excel sheet` |
 | `MAX_COL_WIDTH` | 60 | Maximum column width (characters) |
 | `DATE_FORMAT` | `yyyy-mm-dd hh:mm:ss` | Excel format applied to `_time` |
+
+After changing a constant, bump the static cache (see [Clear the static asset cache](#clear-the-static-asset-cache)) so browsers load the new file.
 
 ## How values are converted
 
@@ -239,24 +247,29 @@ Values are always written as typed cells, never as formulas: a value such as `=S
                                    │  3. manager.data('results',          │
 ┌──────────────────────┐           │       {count:0, output_mode:         │
 │ <search id="...">    │ ◀──────── │        'json_rows'})                 │
-│ (already running in  │  results  │  4. SheetJS builds the worksheet(s)  │
-│  the dashboard)      │           │  5. XLSX.writeFile() → download      │
-└──────────────────────┘           └──────────────────────────────────────┘
+│ (already running in  │  results  │  4. next pages with offset, until    │
+│  the dashboard)      │  (pages)  │     every row of the job is fetched  │
+└──────────────────────┘           │  5. SheetJS builds the worksheet(s)  │
+                                   │  6. XLSX.writeFile() → download      │
+                                   └──────────────────────────────────────┘
 ```
 
-- The button reuses the job the dashboard already ran and fetches its **full** result set (`count: 0`) through the Splunk JS SDK. No second search is dispatched.
-- If the search is still running, the button shows `Preparing...` and the download starts as soon as results are available.
+- The button reuses the job the dashboard already ran and reads its results through the Splunk JS SDK. No second search is dispatched, and the export uses the dashboard's current tokens and time range.
+- Splunk returns at most `maxresultrows` rows (`limits.conf`, `[restapi]`, 50,000 by default) per request, even with `count: 0`. The script therefore requests the following pages with `offset` from the **same** job until it has every row: up to the job's `resultCount` for a finished search, or until an empty page for a post-process search, whose row count is not known in advance. Each request stays within `maxresultrows`, so nothing has to be changed in `limits.conf`.
+- Pages are merged by field name, so a field that only appears in later pages still gets its own column.
+- If the search is still running, the button shows `Preparing...` and the export starts as soon as results are available. While further pages are fetched, it shows `Preparing... <n> rows`.
+- If the search is re-run (token change, refresh) while pages are being fetched, the export stops with `The search was re-run, please retry.` instead of mixing rows from two jobs.
 - SheetJS is registered in RequireJS under the name `xlsx` (the AMD name SheetJS declares). The path is `../app/<app>/xlsx.full.min`, where `<app>` is the app that serves `export_excel.js` (read from the script's own URL, `splunk_excel_extract` by default). It does **not** depend on the app of the dashboard.
 
 ## Limitations
 
 - **Classic Simple XML only.** Dashboard Studio cannot load custom JavaScript.
-- **Client-side generation.** Memory and CPU of the user's machine are the limit. Very large exports (several hundred thousand cells) can make the browser slow or freeze; aggregate with SPL first.
-- **Splunk result cap.** Rows are fetched through the REST API, which is capped by `maxresultrows` (`limits.conf`, `[restapi]`, default 50,000). Larger result sets are silently cut.
-- **Excel limits.** 1,048,576 rows and 16,384 columns per sheet, 32,767 characters per cell, 31 characters per sheet name.
+- **Client-side generation.** Memory and CPU of the user's machine are the limit: every row is held in the browser before the file is written. Very large exports (several hundred thousand cells) can make the browser slow or freeze; aggregate with SPL first.
+- **Splunk result cap.** The REST API returns at most `maxresultrows` rows per request (`limits.conf`, `[restapi]`, default 50,000). The script pages through the job with `offset` until every row is fetched, so no `limits.conf` change is needed; very large jobs simply take several requests. Results the search itself did not keep cannot be exported (for example events beyond a search-side limit, or the events a non-transforming base search drops before a post-process search runs).
+- **Excel limits.** 1,048,576 rows (header included) and 16,384 columns per sheet, 32,767 characters per cell, 31 characters per sheet name. Cell length and sheet names are handled by the script. The row count is **checked**: a search with more than 1,048,575 result rows is not exported and the button shows `Too many rows for one Excel sheet (N, max 1048576)` (N counts the header row); the page fetching stops as soon as the limit is exceeded. Reduce such result sets in SPL (`stats`, filters, `| head 1048575`) or split them over several searches/sheets. The column count is not checked.
 - **Basic formatting only.** Header row, auto-sized columns, filter and date format. SheetJS Community Edition does not write cell styles (colours, bold) or frozen panes.
 - **Only searches with an `id`** can be exported. Searches without an id are invisible to the script.
-- **Current state of the dashboard.** The export contains the results as currently run, with the current tokens and time range. A search that has not run yet (for example one depending on an unset token) makes the button wait until the 5-minute timeout.
+- **Current state of the dashboard.** The export contains the results as currently run, with the current tokens and time range. A search that has not run yet (for example one depending on an unset token) makes the button wait until the 5-minute timeout (`TIMEOUT_MS`).
 - **Time zone.** `_time` is written in the browser's local time; the time zone itself is not stored in the cell.
 - **Security.** A user can export only the data the dashboard already shows them. The export does not bypass any role or index restriction.
 
@@ -269,19 +282,27 @@ Values are always written as typed cells, never as formulas: a value such as `=S
 | `404` on `export_excel.js` | Wrong `script` attribute. From another app, use `script="splunk_excel_extract:export_excel.js"`. |
 | Console: `SheetJS ... could not be loaded` | Same causes as `Script error for "xlsx"`. |
 | Button shows `Search "xxx" not found` | `data-search` does not match any search `id` in the dashboard (case-sensitive). |
-| Button shows `No results to export` | The search finished with zero rows. |
+| Button shows `No results to export` | The search (or every search of a multi-sheet button) finished with zero rows. |
 | Button shows `The search failed.` | The search returned an error; fix the SPL first. |
-| Button shows `Timed out waiting for results.` | The search took more than 5 minutes or never started (unset token). Increase `TIMEOUT_MS` or fix the search. |
+| Button shows `Timed out waiting for results.` | The search produced no results within 5 minutes or never started (unset token), or one results page took more than 5 minutes. Increase `TIMEOUT_MS` or fix the search. |
+| Button shows `The search was re-run, please retry.` | The search restarted (token change, refresh) while the pages were being fetched. Click again once it has finished. |
+| Button shows `Failed to fetch the results.` | A results page request failed (session expired, network, job expired). Reload the dashboard and retry. |
+| Button shows `Export failed (see console)` | SheetJS could not build or write the file. The console shows the error (`[export_excel] Export failed`). |
+| Button stays on `Preparing... <n> rows` for a long time | A very large job is being fetched page by page. Wait, or reduce the result set in SPL. |
 | Changes to the JS have no effect | Static files are cached. Use `/_bump` and a hard refresh. |
-| Fewer rows than expected | `maxresultrows` cap (see [Limitations](#limitations)). |
+| Fewer rows than expected | Check the job's result count in the Job Inspector: the export contains every row of the job. Exactly 50,000 rows has two usual causes: an old cached `export_excel.js` without pagination (bump the static cache), or a search that itself produced only 50,000 rows: for example `\| makeresults count=120000` is capped by `makeresults` at `maxresultrows` (warning in the job), and a post-process search only sees the rows of its base job. Event searches (`index=... \| fields ...`) and `stats` are not capped this way. |
+| Post-process export has the right row count but empty columns | The base search is a non-transforming event search without `\| fields`: Splunk only keeps the default fields (`_time`, `host`, `source`, ...) in its results, so the post-process cannot see the other fields. List them in the base search, e.g. `index=web \| fields _time status bytes`. |
+| Button shows `Too many rows for one Excel sheet (N, max 1048576)` | One search returns more rows than an Excel sheet can hold (1,048,576 rows, header included; `N+` means "at least N", the fetching stopped at the limit). Reduce the result set in SPL (`stats`, filters, `\| head 1048575`) or split it over several searches/sheets. |
 
 ## Splunk Cloud
 
-You cannot copy files to `appserver/static` on Splunk Cloud. Instead:
+You cannot copy files to `appserver/static` on Splunk Cloud. Either:
 
-1. Package the app (including `appserver/static`) as a `.tgz`.
-2. Install it as a **private app** through **Apps → Manage Apps → Install app from file**, or through the Admin Config Service (ACS).
-3. The app goes through **AppInspect** vetting. Custom JavaScript is allowed in private apps; review the report for warnings about the bundled library.
+- install the app from Splunkbase (**Apps → Find More Apps**, or the Admin Config Service), if the published version is marked compatible with Splunk Cloud; or
+- install your own package as a **private app**:
+  1. Package the app (including `appserver/static`) as a `.tgz` (see [Packaging](#packaging-and-uninstalling)).
+  2. Upload it through **Apps → Manage Apps → Install app from file**, or through the Admin Config Service (ACS).
+  3. The app goes through **AppInspect** vetting. Custom JavaScript is allowed; the `check_for_splunk_js` warning is informational. For a private app, set `check_for_updates = false` in `default/app.conf` to avoid the `check_for_updates_disabled` warning.
 
 ## Updating SheetJS
 
@@ -295,24 +316,45 @@ The bundled `xlsx.full.min.js` is the Community Edition **0.20.3**, downloaded f
 
 ### Build the package
 
-From the folder that contains `splunk_excel_extract/`:
+Before a release, set the new version in `default/app.conf` (`version` in both `[id]` and `[launcher]`) and increment `build` in `[install]`: Splunk Web uses `build` to refresh the cached files of `appserver/static` after an upgrade.
+
+From the folder that contains `splunk_excel_extract/`, with GNU tar (Linux or WSL):
 
 ```bash
-COPYFILE_DISABLE=1 tar --exclude='.*' --owner=0 --group=0 \
+tar --exclude='.*' --exclude='*Zone.Identifier' \
+    --exclude='splunk_excel_extract/local' \
+    --exclude='splunk_excel_extract/metadata/local.meta' \
+    --owner=0 --group=0 \
     -czf splunk_excel_extract.tgz splunk_excel_extract
+tar -tzvf splunk_excel_extract.tgz   # check the content
 ```
 
-`--exclude='.*'` keeps `.git` and other hidden files out of the package. Splunkbase and AppInspect reject packages that contain them. Splunk accepts `.tgz` and `.spl` (same format, different extension).
+- `--exclude='.*'` keeps `.git` and other hidden files out of the package. Splunkbase and AppInspect reject packages that contain them.
+- `local/` and `metadata/local.meta` hold settings of an instance where the folder was used; they must not be shipped.
+- `*Zone.Identifier` files are created by Windows when files are copied into WSL.
+- On macOS, use `COPYFILE_DISABLE=1` and GNU tar (`gtar`) so that no `._*` files are added.
+- If the files have Windows (CRLF) line endings, for example after a checkout with Git's `core.autocrlf=true`, convert them to LF first or build the package from a Linux/WSL checkout. `git -c core.autocrlf=false archive --format=tar.gz --prefix=splunk_excel_extract/ -o splunk_excel_extract.tgz HEAD` also produces a clean package with LF endings, from the last commit only (uncommitted changes are not included).
+
+Splunk accepts `.tgz`, `.tar.gz` and `.spl` (same format, different extension).
 
 ### Validate before uploading to Splunkbase
 
+In a Python virtual environment (Linux, macOS or WSL; AppInspect needs `libmagic`):
+
 ```bash
+python3 -m venv .venv-appinspect && . .venv-appinspect/bin/activate
 pip install splunk-appinspect
 splunk-appinspect inspect splunk_excel_extract.tgz --mode precert \
-    --included-tags cloud --included-tags splunk_appinspect
+    --included-tags cloud --included-tags splunk_appinspect \
+    --data-format json --output-file appinspect_report.json
 ```
 
-The expected result is 0 failures. Two warnings are normal: `check_for_splunk_js` (telemetry only) and `check_for_updates_disabled`, which applies only to private apps. Splunkbase apps keep `check_for_updates = true`.
+Create the virtual environment outside the app folder so it is not packaged. The expected result is 0 failures and 0 errors. Two warnings are normal:
+
+- `check_for_splunk_js`: Splunk collects telemetry on apps that use SplunkJS; it has no impact on the app.
+- `check_for_updates_disabled`: applies only to private apps that are not uploaded to Splunkbase. Splunkbase apps keep `check_for_updates = true`.
+
+One check is skipped, `check_for_valid_package_id`, because the app has no `app.manifest` (optional, used by the Splunk Packaging Toolkit).
 
 ### Uninstall
 
